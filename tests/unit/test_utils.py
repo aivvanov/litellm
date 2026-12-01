@@ -393,10 +393,33 @@ def test_get_model_info_prefers_exact_dated_key_over_stripped(
 
 
 def test_get_model_info_internal_failure_is_not_reported_as_unmapped() -> None:
-    with patch("litellm.utils.get_potential_model_names", side_effect=RuntimeError("malformed metadata")):
+    with patch("litellm.utils.model_info_lookup_name", side_effect=RuntimeError("malformed metadata")):
         with pytest.raises(Exception, match="This model isn't mapped yet") as exc_info:
             litellm.utils.get_model_info_helper(model="gpt-4o", custom_llm_provider="openai")
     assert not isinstance(exc_info.value, litellm.ModelNotMappedError)
+
+
+@pytest.mark.parametrize(
+    ("row", "preserve_unset_costs", "expected"),
+    [
+        ({"input_cost_per_token": 1e-6}, True, (1e-6, None)),
+        ({"input_cost_per_token": 1e-6}, False, (1e-6, 0)),
+        ({"output_cost_per_token": None}, True, (None, None)),
+    ],
+)
+def test_model_info_reads_a_token_price_its_row_leaves_unset_as_none_only_when_asked(
+    monkeypatch: pytest.MonkeyPatch,
+    row: dict[str, object],
+    preserve_unset_costs: bool,
+    expected: tuple[float | None, float | None],
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost, "tts-unset-prices-9", {"litellm_provider": "openai", "mode": "audio_speech", **row}
+    )
+    info: Final = litellm.utils.get_model_info_helper(
+        model="tts-unset-prices-9", custom_llm_provider="openai", preserve_unset_costs=preserve_unset_costs
+    )
+    assert (info["input_cost_per_token"], info["output_cost_per_token"]) == expected
 
 
 def test_check_provider_match_azure_ai_allows_openai_and_azure():

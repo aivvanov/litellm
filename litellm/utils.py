@@ -272,7 +272,6 @@ from litellm.types.llms.openai import (
     OpenAIWebSearchOptions,
 )
 from litellm.types.utils import (
-    ABOVE_THRESHOLD_COST_KEY_PATTERN,
     API_KEY_UPSTREAM_PARAMS,
     OPENAI_RESPONSE_HEADERS,
     AdminApiKeySecretReference,
@@ -7393,10 +7392,6 @@ def get_model_cost_key(potential_key: str) -> str | None:
 _get_model_cost_key = get_model_cost_key
 
 
-def _get_model_info_from_model_cost(key: str) -> dict[str, object]:
-    return litellm.model_cost[key]
-
-
 def _check_provider_match(model_info: dict, custom_llm_provider: str | None) -> bool:
     """
     Check if the model info provider matches the custom provider.
@@ -7461,19 +7456,6 @@ class PotentialModelNamesAndCustomLLMProvider(TypedDict):
     combined_stripped_model_name: str
     provider_prefixed_model_name: ReadOnly[str]
     custom_llm_provider: str
-
-
-def _first_registered_match(
-    candidates: Sequence[str], custom_llm_provider: str | None
-) -> tuple[str | None, dict[str, object] | None]:
-    registered_keys: Final = (key for key in map(get_model_cost_key, candidates) if key is not None)
-    entries: Final = ((key, _get_model_info_from_model_cost(key=key)) for key in registered_keys)
-    matches: Final = (
-        (key, info)
-        for key, info in entries
-        if _check_provider_match(model_info=info, custom_llm_provider=custom_llm_provider)
-    )
-    return next(matches, (None, None))
 
 
 def _model_cost_lookup_order(
@@ -7722,9 +7704,6 @@ def _is_potential_model_name_in_model_cost(
     )
 
 
-_ABOVE_THRESHOLD_COST_KEY: Final = ABOVE_THRESHOLD_COST_KEY_PATTERN
-
-
 def _model_not_mapped_message(model: str, custom_llm_provider: str | None) -> str:
     return (
         f"This model isn't mapped yet. model={model}, custom_llm_provider={custom_llm_provider}. "
@@ -7764,493 +7743,105 @@ def _look_up_model_info(
     catalog_only: bool = False,
     preserve_unset_costs: bool = False,
 ) -> ModelInfoBase | FailedLookup[ModelInfoBase]:
-    from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
-
     try:
-        azure_llms: Final = {**litellm.azure_llms, **litellm.azure_embedding_models}
-        if model in azure_llms:
-            model = azure_llms[model]
-        if custom_llm_provider is not None and custom_llm_provider == "vertex_ai_beta":
-            custom_llm_provider = "vertex_ai"
-        if custom_llm_provider is not None and custom_llm_provider == "vertex_ai":
-            if "meta/" + model in litellm.vertex_llama3_models:
-                model = "meta/" + model
-            elif (
-                model + "@latest" in litellm.vertex_mistral_models or model + "@latest" in litellm.vertex_ai_ai21_models
-            ):
-                model = model + "@latest"
-        ##########################
-        potential_model_names: Final = get_potential_model_names(
-            model=model, custom_llm_provider=custom_llm_provider or declared_authenticating_provider(model)
+        provider_model_info: Final = (
+            None if catalog_only else _provider_model_info(model, custom_llm_provider, api_base, api_key)
         )
-
-        custom_llm_provider = potential_model_names["custom_llm_provider"]
-        model_cost_custom_llm_provider: Final = custom_llm_provider
-        #########################
-        provider_config: BaseLLMModelInfo | None = None
-        if not catalog_only and custom_llm_provider and custom_llm_provider in LlmProvidersSet:
-            provider_config = ProviderConfigManager.get_provider_model_info(
-                model=model, provider=LlmProviders(custom_llm_provider)
-            )
-        if provider_config is not None:
-            provider_get_model_info: Final = getattr(provider_config, "look_up_model_info", None) or getattr(
-                provider_config, "get_model_info", None
-            )
-            if callable(provider_get_model_info):
-                try:
-                    provider_model_info: Final = provider_get_model_info(
-                        model=model,
-                        api_base=api_base,
-                        api_key=api_key,
-                    )
-                    if provider_model_info is not None:
-                        return provider_model_info
-                except Exception as e:
-                    verbose_logger.warning(
-                        "Could not get dynamic model info for model=%s, provider=%s; "
-                        "falling back to the static cost map: %s",
-                        model,
-                        custom_llm_provider,
-                        e,
-                    )
-
-        if not catalog_only and custom_llm_provider == "huggingface":
-            max_tokens: Final = _get_max_position_embeddings(model_name=model)
-            return ModelInfoBase(
-                key=model,
-                max_tokens=max_tokens,
-                max_input_tokens=None,
-                max_output_tokens=None,
-                input_cost_per_token=0,
-                output_cost_per_token=0,
-                litellm_provider="huggingface",
-                mode="chat",
-                supports_system_messages=None,
-                supports_response_schema=None,
-                supports_function_calling=None,
-                supports_tool_choice=None,
-                supports_assistant_prefill=None,
-                supports_prompt_caching=None,
-                supports_prompt_cache_breakpoint=None,
-                supports_openai_prompt_cache_breakpoint=None,
-                supports_bedrock_converse_cache_point=None,
-                supports_thinking_cache_preservation=None,
-                supports_computer_use=None,
-                supports_pdf_input=None,
-            )
-        else:
-            """
-            Check if: (in order of specificity)
-            1. 'custom_llm_provider/model' in litellm.model_cost. Checks "groq/llama3-8b-8192" if model="llama3-8b-8192" and custom_llm_provider="groq"
-            2. 'model' in litellm.model_cost. Checks "gemini-1.5-pro-002" in  litellm.model_cost if model="gemini-1.5-pro-002" and custom_llm_provider=None
-            3. 'region_free_combined_model_name' in litellm.model_cost. Checks "bedrock_mantle/anthropic.claude-opus-5-5" if
-               model="bedrock_mantle/us-east-1/anthropic.claude-opus-5-5", before 4 reaches the bare Bedrock row. Same as 1 for every other provider.
-            4. 'split_model' in litellm.model_cost. Checks "au.anthropic.claude-opus-4-8" in litellm.model_cost if model="bedrock/au.anthropic.claude-opus-4-8"
-            5. 'combined_stripped_model_name' in litellm.model_cost. Checks if 'gemini/gemini-1.5-flash' in model map, if 'gemini/gemini-1.5-flash-001' given.
-            6. 'stripped_model_name' in litellm.model_cost. Checks if 'ft:gpt-3.5-turbo' in model map, if 'ft:gpt-3.5-turbo:my-org:custom_suffix:id' given.
-            7. 'provider_prefixed_model_name' in litellm.model_cost, for providers whose own model ids repeat the
-               litellm provider name. Checks "perplexity/perplexity/glm-5.2" if model="perplexity/glm-5.2" and
-               custom_llm_provider="perplexity", where 1-6 all read the leading "perplexity/" as the litellm prefix
-               and strip it. Tried last so no model that already resolves through 1-6 can change.
-            """
-
-            lookup: Final = _first_registered_match(
-                _model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
-            )
-            key: str | None = lookup[0]
-            _model_info: dict[str, Any] | None = lookup[1]
-
-            if _model_info is not None and key is not None:
-                fill_missing: Final = mapped_model_fill_missing(key, _model_info)
-                if fill_missing is not None:
-                    _model_info = {
-                        **{k: v for k, v in fill_missing.items() if k not in _model_info},
-                        **_model_info,
-                    }
-
-            if _model_info is None:
-                generalization: Final = _get_model_info_from_generalization(
-                    model=model,
-                    potential_model_names=potential_model_names,
-                    custom_llm_provider=custom_llm_provider,
-                )
-                if generalization is not None:
-                    key, _model_info = generalization
-
-            if _model_info is None or key is None:
-                verbose_logger.debug("model not found in litellm.model_cost, tried: %s", potential_model_names)
-                raise ModelNotMappedError(_model_not_mapped_message(model, custom_llm_provider))
-            _input_cost_per_token: float | None = _model_info.get("input_cost_per_token")
-            if _input_cost_per_token is None and not preserve_unset_costs:
-                # default value to 0, be noisy about this
-                verbose_logger.debug(
-                    "model=%s, custom_llm_provider=%s has no input_cost_per_token in model_cost_map. Defaulting to 0.",
-                    model,
-                    custom_llm_provider,
-                )
-                _input_cost_per_token = 0
-
-            _output_cost_per_token: float | None = _model_info.get("output_cost_per_token")
-            if _output_cost_per_token is None and not preserve_unset_costs:
-                # default value to 0, be noisy about this
-                verbose_logger.debug(
-                    "model=%s, custom_llm_provider=%s has no output_cost_per_token in model_cost_map. Defaulting to 0.",
-                    model,
-                    custom_llm_provider,
-                )
-                _output_cost_per_token = 0
-
-            returned_model_info: Final = ModelInfoBase(
-                key=key,
-                max_tokens=_model_info.get("max_output_tokens") or _model_info.get("max_input_tokens"),
-                max_input_tokens=_model_info.get("max_input_tokens", None),
-                max_output_tokens=_model_info.get("max_output_tokens", None),
-                input_cost_per_token=_input_cost_per_token,
-                input_cost_per_token_flex=_model_info.get("input_cost_per_token_flex", None),
-                input_cost_per_token_priority=_model_info.get("input_cost_per_token_priority", None),
-                input_cost_per_token_balanced=_model_info.get("input_cost_per_token_balanced", None),
-                input_cost_per_token_ultrafast=_model_info.get("input_cost_per_token_ultrafast", None),
-                cache_creation_input_token_cost=_model_info.get("cache_creation_input_token_cost", None),
-                cache_creation_input_token_cost_above_200k_tokens=_model_info.get(
-                    "cache_creation_input_token_cost_above_200k_tokens", None
-                ),
-                cache_creation_input_token_cost_above_272k_tokens=_model_info.get(
-                    "cache_creation_input_token_cost_above_272k_tokens", None
-                ),
-                cache_creation_input_token_cost_above_272k_tokens_priority=_model_info.get(
-                    "cache_creation_input_token_cost_above_272k_tokens_priority", None
-                ),
-                cache_creation_input_token_cost_above_272k_tokens_flex=_model_info.get(
-                    "cache_creation_input_token_cost_above_272k_tokens_flex", None
-                ),
-                cache_creation_input_token_cost_above_272k_tokens_ultrafast=_model_info.get(
-                    "cache_creation_input_token_cost_above_272k_tokens_ultrafast", None
-                ),
-                cache_creation_input_token_cost_flex=_model_info.get("cache_creation_input_token_cost_flex", None),
-                cache_creation_input_token_cost_priority=_model_info.get(
-                    "cache_creation_input_token_cost_priority", None
-                ),
-                cache_creation_input_token_cost_ultrafast=_model_info.get(
-                    "cache_creation_input_token_cost_ultrafast", None
-                ),
-                cache_read_input_token_cost=_model_info.get("cache_read_input_token_cost", None),
-                cache_read_input_audio_token_cost=_model_info.get("cache_read_input_audio_token_cost", None),
-                cache_read_input_audio_token_cost_flex=_model_info.get("cache_read_input_audio_token_cost_flex", None),
-                cache_read_input_audio_token_cost_priority=_model_info.get(
-                    "cache_read_input_audio_token_cost_priority", None
-                ),
-                cache_read_input_audio_token_cost_batches=_model_info.get(
-                    "cache_read_input_audio_token_cost_batches", None
-                ),
-                cache_read_input_image_token_cost_batches=_model_info.get(
-                    "cache_read_input_image_token_cost_batches", None
-                ),
-                explicit_cache_read_input_token_cost=_model_info.get("explicit_cache_read_input_token_cost", None),
-                cache_read_input_image_token_cost=_model_info.get("cache_read_input_image_token_cost", None),
-                cache_read_input_image_token_cost_priority=_model_info.get(
-                    "cache_read_input_image_token_cost_priority", None
-                ),
-                prompt_cache_min_tokens=_model_info.get("prompt_cache_min_tokens", None),
-                cache_read_input_token_cost_above_200k_tokens=_model_info.get(
-                    "cache_read_input_token_cost_above_200k_tokens", None
-                ),
-                cache_read_input_token_cost_above_200k_tokens_priority=_model_info.get(
-                    "cache_read_input_token_cost_above_200k_tokens_priority", None
-                ),
-                cache_read_input_token_cost_above_272k_tokens=_model_info.get(
-                    "cache_read_input_token_cost_above_272k_tokens", None
-                ),
-                cache_read_input_token_cost_above_272k_tokens_priority=_model_info.get(
-                    "cache_read_input_token_cost_above_272k_tokens_priority", None
-                ),
-                cache_read_input_token_cost_above_272k_tokens_flex=_model_info.get(
-                    "cache_read_input_token_cost_above_272k_tokens_flex", None
-                ),
-                cache_read_input_token_cost_above_272k_tokens_ultrafast=_model_info.get(
-                    "cache_read_input_token_cost_above_272k_tokens_ultrafast", None
-                ),
-                cache_read_input_token_cost_above_512k_tokens=_model_info.get(
-                    "cache_read_input_token_cost_above_512k_tokens", None
-                ),
-                cache_read_input_token_cost_flex=_model_info.get("cache_read_input_token_cost_flex", None),
-                cache_read_input_token_cost_priority=_model_info.get("cache_read_input_token_cost_priority", None),
-                cache_read_input_token_cost_balanced=_model_info.get("cache_read_input_token_cost_balanced", None),
-                cache_read_input_token_cost_ultrafast=_model_info.get("cache_read_input_token_cost_ultrafast", None),
-                cache_read_input_token_cost_batches=_model_info.get("cache_read_input_token_cost_batches"),
-                cache_read_input_token_cost_above_200k_tokens_batches=_model_info.get(
-                    "cache_read_input_token_cost_above_200k_tokens_batches"
-                ),
-                cache_read_input_token_cost_above_272k_tokens_batches=_model_info.get(
-                    "cache_read_input_token_cost_above_272k_tokens_batches"
-                ),
-                cache_creation_input_token_cost_batches=_model_info.get("cache_creation_input_token_cost_batches"),
-                cache_creation_input_token_cost_above_200k_tokens_batches=_model_info.get(
-                    "cache_creation_input_token_cost_above_200k_tokens_batches"
-                ),
-                cache_creation_input_token_cost_above_272k_tokens_batches=_model_info.get(
-                    "cache_creation_input_token_cost_above_272k_tokens_batches"
-                ),
-                cache_creation_input_token_cost_above_1hr=_model_info.get(
-                    "cache_creation_input_token_cost_above_1hr", None
-                ),
-                cache_creation_input_token_cost_above_12hr=_model_info.get(
-                    "cache_creation_input_token_cost_above_12hr", None
-                ),
-                cache_creation_input_token_cost_above_12hr_flex=_model_info.get(
-                    "cache_creation_input_token_cost_above_12hr_flex", None
-                ),
-                cache_creation_input_token_cost_above_12hr_priority=_model_info.get(
-                    "cache_creation_input_token_cost_above_12hr_priority", None
-                ),
-                cache_creation_input_token_cost_above_12hr_above_272k_tokens=_model_info.get(
-                    "cache_creation_input_token_cost_above_12hr_above_272k_tokens", None
-                ),
-                cache_creation_input_token_cost_above_12hr_above_272k_tokens_flex=_model_info.get(
-                    "cache_creation_input_token_cost_above_12hr_above_272k_tokens_flex", None
-                ),
-                cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority=_model_info.get(
-                    "cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority", None
-                ),
-                cache_creation_input_token_cost_above_12hr_batches=_model_info.get(
-                    "cache_creation_input_token_cost_above_12hr_batches", None
-                ),
-                cache_creation_input_token_cost_above_12hr_ultrafast=_model_info.get(
-                    "cache_creation_input_token_cost_above_12hr_ultrafast", None
-                ),
-                cache_creation_input_token_cost_above_12hr_above_272k_tokens_batches=_model_info.get(
-                    "cache_creation_input_token_cost_above_12hr_above_272k_tokens_batches", None
-                ),
-                cache_creation_input_token_cost_above_12hr_above_272k_tokens_ultrafast=_model_info.get(
-                    "cache_creation_input_token_cost_above_12hr_above_272k_tokens_ultrafast", None
-                ),
-                off_peak_pricing=_model_info.get("off_peak_pricing", None),
-                input_cost_per_character=_model_info.get("input_cost_per_character", None),
-                input_cost_per_token_above_128k_tokens=_model_info.get("input_cost_per_token_above_128k_tokens", None),
-                input_cost_per_token_above_200k_tokens=_model_info.get("input_cost_per_token_above_200k_tokens", None),
-                input_cost_per_token_above_200k_tokens_priority=_model_info.get(
-                    "input_cost_per_token_above_200k_tokens_priority", None
-                ),
-                input_cost_per_token_above_272k_tokens=_model_info.get("input_cost_per_token_above_272k_tokens", None),
-                input_cost_per_token_above_272k_tokens_priority=_model_info.get(
-                    "input_cost_per_token_above_272k_tokens_priority", None
-                ),
-                input_cost_per_token_above_272k_tokens_flex=_model_info.get(
-                    "input_cost_per_token_above_272k_tokens_flex", None
-                ),
-                input_cost_per_token_above_272k_tokens_ultrafast=_model_info.get(
-                    "input_cost_per_token_above_272k_tokens_ultrafast", None
-                ),
-                input_cost_per_token_above_512k_tokens=_model_info.get("input_cost_per_token_above_512k_tokens", None),
-                input_cost_per_query=_model_info.get("input_cost_per_query", None),
-                cost_per_second=_model_info.get("cost_per_second", None),
-                input_cost_per_second=_model_info.get("input_cost_per_second", None),
-                input_cost_per_text_message=_model_info.get("input_cost_per_text_message", None),
-                input_cost_per_audio_token=_model_info.get("input_cost_per_audio_token", None),
-                input_cost_per_audio_token_flex=_model_info.get("input_cost_per_audio_token_flex", None),
-                input_cost_per_audio_token_above_200k_tokens=_model_info.get(
-                    "input_cost_per_audio_token_above_200k_tokens", None
-                ),
-                input_cost_per_audio_token_above_200k_tokens_flex=_model_info.get(
-                    "input_cost_per_audio_token_above_200k_tokens_flex", None
-                ),
-                input_cost_per_audio_token_above_200k_tokens_priority=_model_info.get(
-                    "input_cost_per_audio_token_above_200k_tokens_priority", None
-                ),
-                input_cost_per_audio_token_above_200k_tokens_batches=_model_info.get(
-                    "input_cost_per_audio_token_above_200k_tokens_batches", None
-                ),
-                input_cost_per_audio_token_priority=_model_info.get("input_cost_per_audio_token_priority", None),
-                input_cost_per_image_token=_model_info.get("input_cost_per_image_token", None),
-                input_cost_per_image_token_priority=_model_info.get("input_cost_per_image_token_priority", None),
-                input_cost_per_video_token=_model_info.get("input_cost_per_video_token", None),
-                input_cost_per_audio_token_batches=_model_info.get("input_cost_per_audio_token_batches", None),
-                input_cost_per_image_token_batches=_model_info.get("input_cost_per_image_token_batches", None),
-                input_cost_per_image=_model_info.get("input_cost_per_image", None),
-                input_cost_per_audio_per_second=_model_info.get("input_cost_per_audio_per_second", None),
-                input_cost_per_video_per_second=_model_info.get("input_cost_per_video_per_second", None),
-                input_cost_per_token_batches=_model_info.get("input_cost_per_token_batches"),
-                input_cost_per_video_token_batches=_model_info.get("input_cost_per_video_token_batches", None),
-                input_cost_per_token_above_200k_tokens_batches=_model_info.get(
-                    "input_cost_per_token_above_200k_tokens_batches"
-                ),
-                input_cost_per_token_above_200k_tokens_flex=_model_info.get(
-                    "input_cost_per_token_above_200k_tokens_flex", None
-                ),
-                input_cost_per_token_above_272k_tokens_batches=_model_info.get(
-                    "input_cost_per_token_above_272k_tokens_batches"
-                ),
-                output_cost_per_token_batches=_model_info.get("output_cost_per_token_batches"),
-                output_cost_per_token_above_200k_tokens_batches=_model_info.get(
-                    "output_cost_per_token_above_200k_tokens_batches"
-                ),
-                output_cost_per_token_above_200k_tokens_flex=_model_info.get(
-                    "output_cost_per_token_above_200k_tokens_flex", None
-                ),
-                output_cost_per_token_above_272k_tokens_batches=_model_info.get(
-                    "output_cost_per_token_above_272k_tokens_batches"
-                ),
-                output_cost_per_token=_output_cost_per_token,
-                output_cost_per_token_flex=_model_info.get("output_cost_per_token_flex", None),
-                output_cost_per_token_priority=_model_info.get("output_cost_per_token_priority", None),
-                output_cost_per_token_balanced=_model_info.get("output_cost_per_token_balanced", None),
-                output_cost_per_token_ultrafast=_model_info.get("output_cost_per_token_ultrafast", None),
-                regional_processing_uplift_multiplier_eu=_model_info.get(
-                    "regional_processing_uplift_multiplier_eu", None
-                ),
-                regional_processing_uplift_multiplier_us=_model_info.get(
-                    "regional_processing_uplift_multiplier_us", None
-                ),
-                fedramp_uplift_multiplier=_model_info.get("fedramp_uplift_multiplier", None),
-                regional_endpoint_uplift_multiplier=_model_info.get("regional_endpoint_uplift_multiplier", None),
-                output_cost_per_audio_token=_model_info.get("output_cost_per_audio_token", None),
-                output_cost_per_character=_model_info.get("output_cost_per_character", None),
-                output_cost_per_reasoning_token=_model_info.get("output_cost_per_reasoning_token", None),
-                output_cost_per_reasoning_token_flex=_model_info.get("output_cost_per_reasoning_token_flex", None),
-                output_cost_per_reasoning_token_priority=_model_info.get(
-                    "output_cost_per_reasoning_token_priority", None
-                ),
-                output_cost_per_token_above_128k_tokens=_model_info.get(
-                    "output_cost_per_token_above_128k_tokens", None
-                ),
-                output_cost_per_character_above_128k_tokens=_model_info.get(
-                    "output_cost_per_character_above_128k_tokens", None
-                ),
-                output_cost_per_token_above_200k_tokens=_model_info.get(
-                    "output_cost_per_token_above_200k_tokens", None
-                ),
-                output_cost_per_token_above_200k_tokens_priority=_model_info.get(
-                    "output_cost_per_token_above_200k_tokens_priority", None
-                ),
-                output_cost_per_token_above_272k_tokens=_model_info.get(
-                    "output_cost_per_token_above_272k_tokens", None
-                ),
-                output_cost_per_token_above_272k_tokens_priority=_model_info.get(
-                    "output_cost_per_token_above_272k_tokens_priority", None
-                ),
-                output_cost_per_token_above_272k_tokens_flex=_model_info.get(
-                    "output_cost_per_token_above_272k_tokens_flex", None
-                ),
-                output_cost_per_token_above_272k_tokens_ultrafast=_model_info.get(
-                    "output_cost_per_token_above_272k_tokens_ultrafast", None
-                ),
-                output_cost_per_token_above_512k_tokens=_model_info.get(
-                    "output_cost_per_token_above_512k_tokens", None
-                ),
-                output_cost_per_second=_model_info.get("output_cost_per_second", None),
-                output_cost_per_second_1080p=_model_info.get("output_cost_per_second_1080p", None),
-                output_cost_per_video_clip=_model_info.get("output_cost_per_video_clip", None),
-                output_cost_per_second_480p=_model_info.get("output_cost_per_second_480p", None),
-                output_cost_per_second_720p=_model_info.get("output_cost_per_second_720p", None),
-                output_cost_per_second_768p=_model_info.get("output_cost_per_second_768p", None),
-                output_cost_per_second_2k=_model_info.get("output_cost_per_second_2k", None),
-                output_cost_per_second_4k=_model_info.get("output_cost_per_second_4k", None),
-                output_cost_per_video=_model_info.get("output_cost_per_video", None),
-                output_cost_per_video_per_second=_model_info.get("output_cost_per_video_per_second", None),
-                output_cost_per_image=_model_info.get("output_cost_per_image", None),
-                output_cost_per_image_1K=_model_info.get("output_cost_per_image_1K", None),
-                output_cost_per_image_2K=_model_info.get("output_cost_per_image_2K", None),
-                output_cost_per_billable_unit=_model_info.get("output_cost_per_billable_unit", None),
-                output_cost_per_pixel=_model_info.get("output_cost_per_pixel", None),
-                output_cost_per_image_token=_model_info.get("output_cost_per_image_token", None),
-                output_cost_per_image_token_batches=_model_info.get("output_cost_per_image_token_batches", None),
-                output_cost_per_image_token_priority=_model_info.get("output_cost_per_image_token_priority", None),
-                output_cost_per_image_token_flex=_model_info.get("output_cost_per_image_token_flex", None),
-                output_cost_per_video_token=_model_info.get("output_cost_per_video_token", None),
-                output_vector_size=_model_info.get("output_vector_size", None),
-                citation_cost_per_token=_model_info.get("citation_cost_per_token", None),
-                tiered_pricing=_model_info.get("tiered_pricing", None),
-                litellm_provider=_model_info.get("litellm_provider", custom_llm_provider),
-                mode=_model_info.get("mode"),
-                supported_endpoints=_model_info.get("supported_endpoints", None),
-                supports_system_messages=_model_info.get("supports_system_messages", None),
-                supports_response_schema=_model_info.get("supports_response_schema", None),
-                supports_vision=_model_info.get("supports_vision", None),
-                supports_function_calling=_model_info.get("supports_function_calling", None),
-                supports_parallel_function_calling=_model_info.get("supports_parallel_function_calling", None),
-                supports_tool_choice=_model_info.get("supports_tool_choice", None),
-                supports_assistant_prefill=_model_info.get("supports_assistant_prefill", None),
-                supports_prompt_caching=_model_info.get("supports_prompt_caching", None),
-                supports_prompt_cache_breakpoint=_model_info.get("supports_prompt_cache_breakpoint", None),
-                supports_openai_prompt_cache_breakpoint=_model_info.get(
-                    "supports_openai_prompt_cache_breakpoint", None
-                ),
-                supports_bedrock_converse_cache_point=_model_info.get("supports_bedrock_converse_cache_point", None),
-                supports_thinking_cache_preservation=_model_info.get("supports_thinking_cache_preservation", None),
-                supports_audio_input=_model_info.get("supports_audio_input", None),
-                supports_video_input=_model_info.get("supports_video_input", None),
-                supports_box_questions=_model_info.get("supports_box_questions", None),
-                supports_audio_output=_model_info.get("supports_audio_output", None),
-                supports_pdf_input=_model_info.get("supports_pdf_input", None),
-                supports_embedding_image_input=_model_info.get("supports_embedding_image_input", None),
-                supports_native_streaming=_model_info.get("supports_native_streaming", None),
-                supports_native_structured_output=native_structured_output_support(_model_info),
-                supports_bedrock_native_structured_output=_model_info.get(
-                    "supports_bedrock_native_structured_output", None
-                ),
-                supports_bedrock_native_structured_output_by_default=_model_info.get(
-                    "supports_bedrock_native_structured_output_by_default", None
-                ),
-                supports_web_search=_model_info.get("supports_web_search", None),
-                supports_url_context=_model_info.get("supports_url_context", None),
-                supports_continuation=_model_info.get("supports_continuation", None),
-                supports_reasoning=_model_info.get("supports_reasoning", None),
-                supports_adaptive_thinking=_model_info.get("supports_adaptive_thinking", None),
-                supports_legacy_thinking=_model_info.get("supports_legacy_thinking", None),
-                thinking_always_on=_model_info.get("thinking_always_on", None),
-                thinking_on_by_default=_model_info.get("thinking_on_by_default", None),
-                supports_tool_search=_model_info.get("supports_tool_search", None),
-                supports_per_turn_control=_model_info.get("supports_per_turn_control", None),
-                supports_server_side_fallback=_model_info.get("supports_server_side_fallback", None),
-                supports_mid_conversation_system=_model_info.get("supports_mid_conversation_system", None),
-                supports_anthropic_thinking_payload=_model_info.get("supports_anthropic_thinking_payload", None),
-                supports_anthropic_compaction=_model_info.get("supports_anthropic_compaction", None),
-                supports_none_reasoning_effort=_model_info.get("supports_none_reasoning_effort", None),
-                supports_minimal_reasoning_effort=_model_info.get("supports_minimal_reasoning_effort", None),
-                supports_low_reasoning_effort=_model_info.get("supports_low_reasoning_effort", None),
-                supports_xhigh_reasoning_effort=_model_info.get("supports_xhigh_reasoning_effort", None),
-                supports_max_reasoning_effort=_model_info.get("supports_max_reasoning_effort", None),
-                reasoning_effort_levels=_model_info.get("reasoning_effort_levels", None),
-                reasoning_modes=_model_info.get("reasoning_modes", None),
-                reasoning_contexts=_model_info.get("reasoning_contexts", None),
-                default_reasoning_effort=_model_info.get("default_reasoning_effort", None),
-                bedrock_output_config_effort_ceiling=_model_info.get("bedrock_output_config_effort_ceiling", None),
-                bedrock_converse_supports_strict_tools=_model_info.get("bedrock_converse_supports_strict_tools", None),
-                supports_regex_lookaround=_model_info.get("supports_regex_lookaround", None),
-                supports_computer_use=_model_info.get("supports_computer_use", None),
-                search_context_cost_per_query=_model_info.get("search_context_cost_per_query", None),
-                search_queries_cost_per_query=_model_info.get("search_queries_cost_per_query"),
-                web_search_billing_unit=_model_info.get("web_search_billing_unit", None),
-                search_free_requests=_model_info.get("search_free_requests", None),
-                google_maps_grounding_cost_per_query=_model_info.get("google_maps_grounding_cost_per_query", None),
-                tpm=_model_info.get("tpm", None),
-                rpm=_model_info.get("rpm", None),
-                ocr_cost_per_page=_model_info.get("ocr_cost_per_page", None),
-                ocr_cost_per_page_batches=_model_info.get("ocr_cost_per_page_batches", None),
-                ocr_cost_per_credit=_model_info.get("ocr_cost_per_credit", None),
-                annotation_cost_per_page=_model_info.get("annotation_cost_per_page", None),
-                annotation_cost_per_page_batches=_model_info.get("annotation_cost_per_page_batches", None),
-                provider_specific_entry=_model_info.get("provider_specific_entry", None),
-                uses_embed_content=_model_info.get("uses_embed_content", None),
-                supports_image_size=_model_info.get("supports_image_size", None),
-                supported_audio_formats=_model_info.get("supported_audio_formats", None),
-                token_count_framing=_model_info.get("token_count_framing", None),
-                token_count_tool_framing=_model_info.get("token_count_tool_framing", None),
-                token_count_responses_framing=_model_info.get("token_count_responses_framing", None),
-                token_count_responses_tool_framing=_model_info.get("token_count_responses_tool_framing", None),
-                token_count_model=_model_info.get("token_count_model", None),
-                token_count_tokenizer=_model_info.get("token_count_tokenizer", None),
-                vertex_ai_audio_api=_model_info.get("vertex_ai_audio_api", None),
-            )
-            cost_entries: Final[Mapping[str, object]] = MappingProxyType(_model_info)
-            for cost_key, cost_value in cost_entries.items():
-                if cost_key not in returned_model_info and _ABOVE_THRESHOLD_COST_KEY.search(cost_key) is not None:
-                    returned_model_info[cost_key] = cost_value
-            return returned_model_info
-    except ModelNotMappedError:
-        raise
+        if provider_model_info is not None:
+            return provider_model_info
+        found: Final = model_cost_inputs.model_info_of(model, custom_llm_provider, preserve_unset_costs)
     except Exception as e:
         verbose_logger.debug("Error getting model info: %s", e)
         raise Exception(_model_not_mapped_message(model, custom_llm_provider))
+    if found is None:
+        name, provider = _lookup_identity(model, custom_llm_provider)
+        verbose_logger.debug("model not found in litellm.model_cost: model=%s, custom_llm_provider=%s", name, provider)
+        raise ModelNotMappedError(_model_not_mapped_message(name, provider))
+    return found
+
+
+def model_info_lookup_name(model: str, custom_llm_provider: str | None) -> str:
+    """The name ``get_model_info`` reads ``model`` as: an Azure deployment name as the model it stands for, and a
+    Vertex model by its ``meta/`` or ``@latest`` spelling."""
+    named: Final = {**litellm.azure_llms, **litellm.azure_embedding_models}.get(model, model)
+    if custom_llm_provider != "vertex_ai":
+        return named
+    if f"meta/{named}" in litellm.vertex_llama3_models:
+        return f"meta/{named}"
+    if f"{named}@latest" in litellm.vertex_mistral_models or f"{named}@latest" in litellm.vertex_ai_ai21_models:
+        return f"{named}@latest"
+    return named
+
+
+def inferred_lookup_provider(model: str) -> tuple[str, str] | None:
+    """The split model and provider ``get_llm_provider`` reads ``model`` as, ``None`` when it raises."""
+    try:
+        split_model, provider, _, _ = litellm_utils.get_llm_provider(model=model)
+    except Exception:  # noqa: BLE001  # get_potential_model_names treats any failure as no provider
+        return None
+    return split_model, provider
+
+
+def _lookup_identity(model: str, custom_llm_provider: str | None) -> tuple[str, str | None]:
+    from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
+
+    given: Final = "vertex_ai" if custom_llm_provider == "vertex_ai_beta" else custom_llm_provider
+    name: Final = model_info_lookup_name(model, given)
+    declared: Final = given or declared_authenticating_provider(name)
+    if declared:
+        return name, declared
+    inferred: Final = inferred_lookup_provider(name)
+    return name, inferred[1] if inferred is not None else None
+
+
+def _provider_model_info(
+    model: str, custom_llm_provider: str | None, api_base: str | None, api_key: str | None
+) -> ModelInfoBase | FailedLookup[ModelInfoBase] | None:
+    name, provider = _lookup_identity(model, custom_llm_provider)
+    provider_config: Final = (
+        ProviderConfigManager.get_provider_model_info(model=name, provider=LlmProviders(provider))
+        if provider is not None and provider in LlmProvidersSet
+        else None
+    )
+    provider_get_model_info: Final = getattr(provider_config, "look_up_model_info", None) or getattr(
+        provider_config, "get_model_info", None
+    )
+    if callable(provider_get_model_info):
+        try:
+            provider_model_info: Final = provider_get_model_info(model=name, api_base=api_base, api_key=api_key)
+            if provider_model_info is not None:
+                return provider_model_info
+        except Exception as e:
+            verbose_logger.warning(
+                "Could not get dynamic model info for model=%s, provider=%s; falling back to the static cost map: %s",
+                name,
+                provider,
+                e,
+            )
+    if provider != "huggingface":
+        return None
+    return ModelInfoBase(
+        key=name,
+        max_tokens=_get_max_position_embeddings(model_name=name),
+        max_input_tokens=None,
+        max_output_tokens=None,
+        input_cost_per_token=0,
+        output_cost_per_token=0,
+        litellm_provider="huggingface",
+        mode="chat",
+        supports_system_messages=None,
+        supports_response_schema=None,
+        supports_function_calling=None,
+        supports_tool_choice=None,
+        supports_assistant_prefill=None,
+        supports_prompt_caching=None,
+        supports_prompt_cache_breakpoint=None,
+        supports_openai_prompt_cache_breakpoint=None,
+        supports_bedrock_converse_cache_point=None,
+        supports_thinking_cache_preservation=None,
+        supports_computer_use=None,
+        supports_pdf_input=None,
+    )
 
 
 _get_model_info_helper = get_model_info_helper

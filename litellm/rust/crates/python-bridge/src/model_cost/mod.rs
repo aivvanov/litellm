@@ -1,6 +1,7 @@
 mod fetch;
 mod host;
 mod live;
+mod published;
 mod snapshot;
 mod table;
 
@@ -10,7 +11,7 @@ use litellm_cost::adjust::CostConfig;
 use litellm_host_python::{from_py_argument, to_py};
 use litellm_model_catalog::{
     CapabilityRules, CostMap, FallbackRule, IntegrityLimits, Landed, Pass, Placed, PricingContext,
-    Provenance, RegistrationTable, Registrations, Store, write_pass,
+    Provenance, RegistrationTable, Registrations, Store, UnsetPrice, model_info_base, write_pass,
 };
 use litellm_model_catalog_refresh::{Refreshed, refresh};
 use pyo3::exceptions::PyValueError;
@@ -383,6 +384,28 @@ impl NativeModelCostMap {
             (inputs.cost_map.clone(), applied)
         };
         table::registered_row(py, &cost_map, key, &applied)
+    }
+
+    /// `get_model_info_helper(model, custom_llm_provider, catalog_only=True)` over the published table: the
+    /// `ModelInfoBase` fields, `None` when the model is not mapped. A token price the row leaves unset reads `None` when
+    /// `preserve_unset_costs`, else `0`
+    #[pyo3(signature = (model, custom_llm_provider = None, preserve_unset_costs = false))]
+    fn model_info_of<'py>(
+        &self,
+        py: Python<'py>,
+        model: &str,
+        custom_llm_provider: Option<&str>,
+        preserve_unset_costs: bool,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let source = published::Published::new(self, host::published(py)?);
+        let found = litellm_model_catalog::model_info_of(model, custom_llm_provider, &source)?;
+        let unset = match preserve_unset_costs {
+            true => UnsetPrice::None,
+            false => UnsetPrice::Zero,
+        };
+        model_info_base(&found, unset, &source)
+            .map(|fields| published::dict(py, fields))
+            .transpose()
     }
 
     fn registered_keys(&self) -> Vec<String> {
