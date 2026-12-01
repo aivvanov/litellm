@@ -1,5 +1,5 @@
 use litellm_core_utils::get_llm_provider_logic::get_custom_llm_provider;
-use litellm_model_catalog::Catalog;
+use litellm_model_catalog::{Catalog, CatalogReads, ModelInfoOf};
 use litellm_router_core::{Deployment, Error, RegistryHost, host::ModelInfoLookup};
 use serde_json::{Map, Value, json};
 
@@ -24,27 +24,30 @@ impl NativeModelInfoHost<'_> {
     /// made the row. The deployment's own model always has a row, since Python's router registers
     /// it into the cost map when it adds the deployment, and that row holds no window of its own.
     fn row(&self, model: &str) -> Option<(Map<String, Value>, bool)> {
-        let (bare, provider) = get_custom_llm_provider(model, None)
-            .map_or((model, ""), |resolved| {
-                (resolved.model, resolved.custom_llm_provider)
-            });
-        let combined = format!("{provider}/{bare}");
-        let names = [combined.as_str(), model, bare];
-        let registered = self.deployment.params.model.as_str();
-        let Some(fields) = self.catalog.model_info(&names, provider) else {
-            return names.contains(&registered).then(|| {
-                (
-                    Map::from_iter([("key".to_owned(), json!(registered))]),
-                    false,
-                )
-            });
-        };
-        let listed = names
-            .iter()
-            .find_map(|name| self.catalog.lookup(name))
-            .map(|found| found.canonical_key);
-        let key = ("key".to_owned(), json!(listed.unwrap_or(model)));
-        Some((fields.into_iter().chain([key]).collect(), listed.is_none()))
+        let resolved = get_custom_llm_provider(model, None);
+        let (found, generalized) =
+            match CatalogReads::new(self.catalog, self.catalog.capability_rules())
+                .model_info_of(model, resolved.map(|found| found.custom_llm_provider))
+            {
+                ModelInfoOf::Row(found) => (found, false),
+                ModelInfoOf::Rule(found) => (found, true),
+                ModelInfoOf::Unmapped => {
+                    let registered = self.deployment.params.model.as_str();
+                    let names_it = resolved.map_or(model == registered, |found| {
+                        [model, found.model].contains(&registered)
+                            || registered
+                                == format!("{}/{}", found.custom_llm_provider, found.model)
+                    });
+                    return names_it.then(|| {
+                        (
+                            Map::from_iter([("key".to_owned(), json!(registered))]),
+                            false,
+                        )
+                    });
+                }
+            };
+        let key = ("key".to_owned(), json!(found.key));
+        Some((found.fields.into_iter().chain([key]).collect(), generalized))
     }
 }
 

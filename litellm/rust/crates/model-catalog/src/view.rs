@@ -3,19 +3,22 @@
 //! and Python's live `litellm.model_cost` go through the same `CostLookup`
 
 use std::collections::{BTreeSet, HashSet};
+use std::convert::Infallible;
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 use litellm_cost::adjust::CostConfig;
 use litellm_cost::candidates::{self, CandidateTable, NameForms, Registration, RowRef};
 use litellm_cost::price::Adjustments;
 use litellm_cost::row::RowFacts;
 use litellm_llms_types::providers::bedrock::is_bedrock_cross_region_profile_of;
+use litellm_python_compat::truthy::json_truthy;
 use serde_json::Value;
 
 use crate::fallback::CapabilityRules;
 use crate::lower::{BilledPrices, billed_prices};
 use crate::pricing::row_facts;
-use crate::resolve::{Candidates, ModelInfoLookup, lookup};
+use crate::resolve::{Candidates, CatalogSource, InferredProvider, ModelInfoOf, model_info_of};
 use crate::wire::{EntryWire, Fields};
 
 /// The fields that price a call without being a `*cost_per*token*` field, from Python's `_NON_TOKEN_RATE_FIELDS`
@@ -40,6 +43,146 @@ pub trait CatalogView {
     /// The row under `key` lowered for billing as `provider`. A host that keeps lowerings overrides it
     fn lowered(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
         Some(Arc::new(LoweredRow::lower(self.fields(key)?, provider)))
+    }
+}
+
+/// A value in a host's row
+pub trait FieldValue: Clone {
+    /// Python's `isinstance(value, str)`
+    fn text(&self) -> Option<String>;
+}
+
+/// A host's value read the way Python reads it where `ModelInfoBase` branches on it
+pub trait HostValue: FieldValue {
+    /// Python's `bool(value)`
+    fn truthy(&self) -> bool;
+    fn is_none(&self) -> bool;
+    /// The value when it is a `bool`
+    fn as_bool(&self) -> Option<bool>;
+}
+
+impl FieldValue for Value {
+    fn text(&self) -> Option<String> {
+        self.as_str().map(str::to_owned)
+    }
+}
+
+impl HostValue for Value {
+    fn truthy(&self) -> bool {
+        json_truthy(self)
+    }
+
+    fn is_none(&self) -> bool {
+        self.is_null()
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        self.as_bool()
+    }
+}
+
+/// `litellm.azure_llms` and `litellm.azure_embedding_models`: Azure deployment names `get_model_info` reads as
+/// another model
+pub const AZURE_RENAMES: [(&str, &str); 6] = [
+    ("gpt-35-turbo", "azure/gpt-35-turbo"),
+    ("gpt-35-turbo-instruct", "azure/gpt-35-turbo-instruct"),
+    ("azure/gpt-41", "gpt-4.1"),
+    ("azure/gpt-41-mini", "gpt-4.1-mini"),
+    ("azure/gpt-41-nano", "gpt-4.1-nano"),
+    ("ada", "azure/ada"),
+];
+
+/// The Vertex model lists a bare Vertex name is read through: `litellm.vertex_llama3_models` holds the rows of
+/// `vertex_ai-llama_models` under `meta/`, and the Mistral and AI21 lists their `@latest` names
+const VERTEX_LISTINGS: [(&str, &str, &str); 3] = [
+    ("meta/", "", "vertex_ai-llama_models"),
+    ("", "@latest", "vertex_ai-mistral_models"),
+    ("", "@latest", "vertex_ai-ai21_models"),
+];
+
+/// A table and its capability rules as the catalog lookup reads them, for a host whose rows are JSON. Its caller
+/// names the provider, so it infers none
+pub struct CatalogReads<'a, V: ?Sized> {
+    table: &'a V,
+    rules: &'a CapabilityRules,
+}
+
+impl<'a, V: CatalogView + ?Sized> CatalogReads<'a, V> {
+    pub fn new(table: &'a V, rules: &'a CapabilityRules) -> Self {
+        Self { table, rules }
+    }
+
+    /// `get_model_info_helper(model, provider, catalog_only=True)` over this table
+    pub fn model_info_of(&self, model: &str, provider: Option<&str>) -> ModelInfoOf<Value> {
+        match model_info_of(model, provider, self) {
+            Ok(found) => found,
+            Err(never) => match never {},
+        }
+    }
+
+    /// `name` is a model `listing` holds: a row under it, or under `vertex_ai/` and it, whose provider is `listing`
+    fn lists(&self, listing: &str, name: &str) -> bool {
+        [format!("vertex_ai/{name}"), name.to_owned()]
+            .iter()
+            .filter_map(|key| self.table.fields(key))
+            .any(|row| row.get("litellm_provider").and_then(Value::as_str) == Some(listing))
+    }
+}
+
+fn indexed(fields: Fields) -> IndexMap<String, Value> {
+    fields.into_iter().collect()
+}
+
+impl<V: CatalogView + ?Sized> CatalogSource<Value> for CatalogReads<'_, V> {
+    type Error = Infallible;
+
+    fn find_key(&self, name: &str) -> Result<Option<String>, Infallible> {
+        Ok(self.table.find_key(name))
+    }
+
+    fn row(&self, key: &str) -> Result<Option<IndexMap<String, Value>>, Infallible> {
+        Ok(self
+            .table
+            .fields(key)
+            .map(|fields| indexed(Fields::clone(&fields))))
+    }
+
+    fn capability_fields(&self, name: &str) -> Result<Option<IndexMap<String, Value>>, Infallible> {
+        Ok(self.rules.matching(name).map(indexed))
+    }
+
+    fn filling_fields(
+        &self,
+        key: &str,
+        provider: &str,
+    ) -> Result<IndexMap<String, Value>, Infallible> {
+        Ok(indexed(self.rules.filling(key, provider)))
+    }
+
+    fn inferred_provider(&self, _: &str) -> Result<Option<InferredProvider>, Infallible> {
+        Ok(None)
+    }
+
+    fn renamed_model(
+        &self,
+        model: &str,
+        provider: Option<&str>,
+    ) -> Result<Option<String>, Infallible> {
+        let azure = AZURE_RENAMES
+            .iter()
+            .find(|(name, _)| *name == model)
+            .map(|(_, renamed)| *renamed);
+        let named = azure.unwrap_or(model);
+        let vertex = (provider == Some("vertex_ai"))
+            .then(|| {
+                VERTEX_LISTINGS
+                    .iter()
+                    .map(|(prefix, suffix, listing)| (format!("{prefix}{named}{suffix}"), listing))
+                    .find(|(name, listing)| self.lists(listing, name))
+                    .map(|(name, _)| name)
+            })
+            .flatten();
+        Ok(vertex.or(azure.map(str::to_owned)))
     }
 }
 
@@ -131,12 +274,14 @@ impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
     }
 
     fn lookup(&self, model: &str, provider: &str) -> candidates::ModelInfoLookup {
-        match lookup(self.table, &self.context.rules, model, provider) {
-            ModelInfoLookup::Row(key) => candidates::ModelInfoLookup::Row(key),
-            ModelInfoLookup::Rule(rule) => candidates::ModelInfoLookup::Rule {
-                prices_anything: prices_anything(&rule),
+        match CatalogReads::new(self.table, &self.context.rules)
+            .model_info_of(model, Some(provider))
+        {
+            ModelInfoOf::Row(found) => candidates::ModelInfoLookup::Row(found.key),
+            ModelInfoOf::Rule(rule) => candidates::ModelInfoLookup::Rule {
+                prices_anything: prices_anything(&rule.fields.into_iter().collect()),
             },
-            ModelInfoLookup::Missing => candidates::ModelInfoLookup::Missing,
+            ModelInfoOf::Unmapped => candidates::ModelInfoLookup::Missing,
         }
     }
 
@@ -269,5 +414,89 @@ mod tests {
             panic!("a row is an object")
         };
         assert_eq!(prices_anything(&row), expected);
+    }
+    /// Azure deployment names read as the model they stand for, and a bare Vertex name as the `meta/` or `@latest`
+    /// name a Vertex listing holds, under `vertex_ai/` or not
+    #[rstest]
+    #[case::an_azure_deployment_name("gpt-35-turbo", None, Some("azure/gpt-35-turbo"))]
+    #[case::a_llama_name("llama-9", Some("vertex_ai"), Some("meta/llama-9"))]
+    #[case::a_mistral_name("codestral-9", Some("vertex_ai"), Some("codestral-9@latest"))]
+    #[case::an_ai21_name_without_the_vertex_prefix(
+        "jamba-9",
+        Some("vertex_ai"),
+        Some("jamba-9@latest")
+    )]
+    #[case::a_llama_name_through_another_provider("llama-9", Some("openai"), None)]
+    #[case::a_name_under_another_listing("gemma-9", Some("vertex_ai"), None)]
+    #[case::a_name_no_listing_holds("gemini-9", Some("vertex_ai"), None)]
+    fn the_rust_host_renames_what_pythons_lists_rename(
+        #[case] model: &str,
+        #[case] provider: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let table = table(&[
+            (
+                "vertex_ai/meta/llama-9",
+                json!({"litellm_provider": "vertex_ai-llama_models"}),
+            ),
+            (
+                "vertex_ai/codestral-9@latest",
+                json!({"litellm_provider": "vertex_ai-mistral_models"}),
+            ),
+            (
+                "jamba-9@latest",
+                json!({"litellm_provider": "vertex_ai-ai21_models"}),
+            ),
+            (
+                "vertex_ai/meta/gemma-9",
+                json!({"litellm_provider": "vertex_ai-gemma_models"}),
+            ),
+        ]);
+        let rules = CapabilityRules::default();
+
+        let renamed = CatalogReads::new(&table, &rules).renamed_model(model, provider);
+
+        assert_eq!(renamed, Ok(expected.map(str::to_owned)));
+    }
+
+    /// Pricing reads the catalog lookup: a row by its key, and a name only a capability rule knows as a rule
+    #[rstest]
+    #[case::a_row("claude-test-9", candidates::ModelInfoLookup::Row("claude-test-9".to_owned()))]
+    #[case::a_rule("anthropic.claude-unlisted-9", candidates::ModelInfoLookup::Rule { prices_anything: false })]
+    #[case::nothing("unlisted-9", candidates::ModelInfoLookup::Missing)]
+    fn pricing_reads_the_catalog_lookup(
+        #[case] model: &str,
+        #[case] expected: candidates::ModelInfoLookup,
+    ) {
+        let table = table(&[("claude-test-9", json!({"litellm_provider": "bedrock"}))]);
+        let context = context(names(&["bedrock"]));
+
+        assert_eq!(
+            CostLookup::new(&table, &context).lookup(model, "bedrock"),
+            expected
+        );
+    }
+    /// A row the Rust host finds takes what the capability rules flagged for its provider fill in, and keeps its own
+    #[rstest]
+    fn the_rust_host_fills_a_row_from_its_flagged_rules() {
+        let table = table(&[(
+            "claude-test-9",
+            json!({"litellm_provider": "anthropic", "mode": "chat", "max_input_tokens": 1}),
+        )]);
+        let rules = crate::test_support::bundled_rules();
+
+        let ModelInfoOf::Row(found) =
+            CatalogReads::new(&table, &rules).model_info_of("claude-test-9", Some("anthropic"))
+        else {
+            panic!("the row is found")
+        };
+
+        assert_eq!(
+            (
+                found.fields.contains_key("supports_tool_search"),
+                found.fields.get("max_input_tokens")
+            ),
+            (true, Some(&json!(1)))
+        );
     }
 }
